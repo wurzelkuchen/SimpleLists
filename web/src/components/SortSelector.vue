@@ -86,13 +86,13 @@ const sortOptions = [
   {
     id: 'priority-desc',
     label: 'Priority: High to Low',
-    desc: 'High, Medium, Low, then unset items',
+    desc: 'Highest number first, then unset items',
     icon: '🔺'
   },
   {
     id: 'priority-asc',
     label: 'Priority: Low to High',
-    desc: 'Low, Medium, High, then unset items',
+    desc: 'Lowest number first, then unset items',
     icon: '🔻'
   },
   {

@@ -122,19 +122,30 @@
 
           <div>
             <label class="block text-[10px] font-bold uppercase tracking-wider text-[#49454F] mb-1">
-              Priority (Optional)
+              Priority (Optional — Higher = Higher Priority)
             </label>
-            <div class="grid grid-cols-4 gap-1.5">
+            <div class="relative">
+              <input
+                v-model="editPriority"
+                type="number"
+                step="1"
+                inputmode="numeric"
+                placeholder="None (e.g. 10, 100, 3900)"
+                class="w-full bg-white border border-[#CAC4D0] focus:border-[#6750A4] rounded-xl px-3 pr-8 py-1.5 text-xs sm:text-sm font-medium text-[#1D1B20] placeholder-[#79747E] focus:outline-none shadow-sm transition-all"
+                @keydown.enter.prevent="saveEdit"
+                @keydown.esc="cancelEdit"
+              />
               <button
-                v-for="opt in PRIORITY_OPTIONS"
-                :key="opt.key"
+                v-if="editPriority !== ''"
                 type="button"
-                @click.stop="editPriority = opt.value"
-                class="flex items-center justify-center space-x-1.5 py-1.5 px-2 rounded-xl border text-xs font-semibold transition-all active:scale-95"
-                :class="editPriority === opt.value ? opt.activeClass : 'bg-white border-[#CAC4D0] text-[#49454F] hover:bg-[#F3F0F7]'"
+                @click.stop="editPriority = ''"
+                class="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[#79747E] hover:text-[#1D1B20] rounded-full transition-colors"
+                title="Clear priority"
+                aria-label="Clear priority"
               >
-                <span v-if="opt.dotClass" class="w-1.5 h-1.5 rounded-full shrink-0" :class="opt.dotClass"></span>
-                <span>{{ opt.label }}</span>
+                <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M6 18L18 6M6 6l12 12" />
+                </svg>
               </button>
             </div>
           </div>
@@ -223,17 +234,14 @@
         :class="{ 'mt-0.5': isMultiline }"
       >
         <span
-          v-if="!isEditing && priorityMeta"
-          :title="`Priority: ${priorityMeta.label}`"
-          class="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-md border text-[10px] font-medium tracking-wide transition-opacity"
-          :class="[
-            priorityMeta.badgeClass,
-            item.status !== 'open' ? 'opacity-45' : 'opacity-85'
-          ]"
+          v-if="!isEditing && hasPriority"
+          :title="`Priority: ${item.priority}`"
+          class="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-md border border-[#CAC4D0]/80 bg-[#F3F0F7]/80 text-[#49454F] text-[10px] font-medium font-mono tabular-nums tracking-tight transition-opacity"
+          :class="item.status !== 'open' ? 'opacity-40' : 'opacity-80'"
           data-test="item-priority-badge"
         >
-          <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="priorityMeta.dotClass"></span>
-          <span>{{ priorityMeta.shortLabel }}</span>
+          <span class="text-[9px] text-[#6750A4]/75 font-sans">▲</span>
+          <span>{{ item.priority }}</span>
         </span>
         <span 
           v-if="item.status === 'deleted'" 
@@ -274,63 +282,11 @@ const props = defineProps({
   }
 });
 
-const PRIORITY_OPTIONS = [
-  {
-    key: 'none',
-    value: null,
-    label: 'None',
-    dotClass: null,
-    activeClass: 'bg-[#E8DEF8] border-[#6750A4] text-[#21005D] shadow-sm'
-  },
-  {
-    key: 'low',
-    value: 'low',
-    label: 'Low',
-    dotClass: 'bg-sky-400',
-    activeClass: 'bg-sky-50 border-sky-400 text-sky-800 shadow-sm'
-  },
-  {
-    key: 'medium',
-    value: 'medium',
-    label: 'Medium',
-    dotClass: 'bg-amber-400',
-    activeClass: 'bg-amber-50 border-amber-400 text-amber-800 shadow-sm'
-  },
-  {
-    key: 'high',
-    value: 'high',
-    label: 'High',
-    dotClass: 'bg-rose-400',
-    activeClass: 'bg-rose-50 border-rose-400 text-rose-800 shadow-sm'
-  }
-];
-
-const PRIORITY_META = {
-  low: {
-    label: 'Low',
-    shortLabel: 'Low',
-    dotClass: 'bg-sky-400',
-    badgeClass: 'bg-sky-50/70 text-sky-700 border-sky-200/70'
-  },
-  medium: {
-    label: 'Medium',
-    shortLabel: 'Med',
-    dotClass: 'bg-amber-400',
-    badgeClass: 'bg-amber-50/70 text-amber-700 border-amber-200/70'
-  },
-  high: {
-    label: 'High',
-    shortLabel: 'High',
-    dotClass: 'bg-rose-400',
-    badgeClass: 'bg-rose-50/70 text-rose-700 border-rose-200/70'
-  }
-};
-
 const emit = defineEmits(['update-status', 'update-text', 'update-item', 'move']);
 
 const hasDetails = computed(() => !!(props.item.details && props.item.details.trim()));
-const priorityMeta = computed(() => {
-  return props.item.priority ? (PRIORITY_META[props.item.priority] || null) : null;
+const hasPriority = computed(() => {
+  return typeof props.item.priority === 'number' && Number.isFinite(props.item.priority);
 });
 const itemFolder = computed(() => {
   if (!props.item.folderId || !props.folders || props.folders.length === 0) return null;
@@ -344,16 +300,24 @@ const isMultiline = computed(() => isEditing.value || hasDetails.value || !!item
 const isEditing = ref(false);
 const editText = ref('');
 const editDetails = ref('');
-const editPriority = ref(null);
+const editPriority = ref('');
 const editFolderId = ref(null);
 const editInput = ref(null);
 const detailsInput = ref(null);
 const cardSurface = ref(null);
 
+function parseEditPriority(raw) {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? Math.trunc(parsed) : null;
+}
+
 function startEdit() {
   editText.value = props.item.text;
   editDetails.value = props.item.details || '';
-  editPriority.value = props.item.priority || null;
+  editPriority.value = hasPriority.value ? String(props.item.priority) : '';
   editFolderId.value = props.item.folderId || null;
   isEditing.value = true;
   nextTick(() => {
@@ -380,16 +344,19 @@ function saveEdit() {
     return;
   }
 
+  const parsedPriority = parseEditPriority(editPriority.value);
+  const currentPriority = hasPriority.value ? props.item.priority : null;
+
   const textChanged = trimmedText !== props.item.text;
   const detailsChanged = trimmedDetails !== (props.item.details || '');
-  const priorityChanged = (editPriority.value || null) !== (props.item.priority || null);
+  const priorityChanged = parsedPriority !== currentPriority;
   const folderChanged = (editFolderId.value || null) !== (props.item.folderId || null);
 
   if (textChanged || detailsChanged || priorityChanged || folderChanged) {
     emit('update-item', {
       text: trimmedText,
       details: trimmedDetails,
-      priority: editPriority.value || null,
+      priority: parsedPriority,
       folderId: editFolderId.value || null
     });
     emit('update-text', trimmedText);
@@ -401,7 +368,7 @@ function cancelEdit() {
   isEditing.value = false;
   editText.value = props.item.text;
   editDetails.value = props.item.details || '';
-  editPriority.value = props.item.priority || null;
+  editPriority.value = hasPriority.value ? String(props.item.priority) : '';
   editFolderId.value = props.item.folderId || null;
 }
 

@@ -13,12 +13,18 @@ import { syncLogger } from '../services/logger.js';
 import { CONFIG } from '../config.js';
 import { parseImportLines } from '../services/importUtils.js';
 
-const VALID_PRIORITIES = new Set(['high', 'medium', 'low']);
-const PRIORITY_DESC_ORDER = { high: 1, medium: 2, low: 3 };
-const PRIORITY_ASC_ORDER = { low: 1, medium: 2, high: 3 };
-
 export function normalizePriority(value) {
-  return VALID_PRIORITIES.has(value) ? value : null;
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? Math.trunc(value) : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? Math.trunc(parsed) : null;
+  }
+  return null;
 }
 
 export function sortItemList(items, sortMode) {
@@ -29,17 +35,29 @@ export function sortItemList(items, sortMode) {
       break;
     case 'priority-desc':
       sorted.sort((a, b) => {
-        const rankA = PRIORITY_DESC_ORDER[a.priority] || 99;
-        const rankB = PRIORITY_DESC_ORDER[b.priority] || 99;
-        if (rankA !== rankB) return rankA - rankB;
+        const prioA = normalizePriority(a.priority);
+        const prioB = normalizePriority(b.priority);
+        const hasA = prioA !== null;
+        const hasB = prioB !== null;
+        if (hasA && hasB) {
+          if (prioA !== prioB) return prioB - prioA;
+          return (a.position || 0) - (b.position || 0);
+        }
+        if (hasA !== hasB) return hasA ? -1 : 1;
         return (a.position || 0) - (b.position || 0);
       });
       break;
     case 'priority-asc':
       sorted.sort((a, b) => {
-        const rankA = PRIORITY_ASC_ORDER[a.priority] || 99;
-        const rankB = PRIORITY_ASC_ORDER[b.priority] || 99;
-        if (rankA !== rankB) return rankA - rankB;
+        const prioA = normalizePriority(a.priority);
+        const prioB = normalizePriority(b.priority);
+        const hasA = prioA !== null;
+        const hasB = prioB !== null;
+        if (hasA && hasB) {
+          if (prioA !== prioB) return prioA - prioB;
+          return (a.position || 0) - (b.position || 0);
+        }
+        if (hasA !== hasB) return hasA ? -1 : 1;
         return (a.position || 0) - (b.position || 0);
       });
       break;
