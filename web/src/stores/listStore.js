@@ -13,6 +13,57 @@ import { syncLogger } from '../services/logger.js';
 import { CONFIG } from '../config.js';
 import { parseImportLines } from '../services/importUtils.js';
 
+const VALID_PRIORITIES = new Set(['high', 'medium', 'low']);
+const PRIORITY_DESC_ORDER = { high: 1, medium: 2, low: 3 };
+const PRIORITY_ASC_ORDER = { low: 1, medium: 2, high: 3 };
+
+export function normalizePriority(value) {
+  return VALID_PRIORITIES.has(value) ? value : null;
+}
+
+export function sortItemList(items, sortMode) {
+  const sorted = [...items];
+  switch (sortMode) {
+    case 'custom':
+      sorted.sort((a, b) => (a.position || 0) - (b.position || 0));
+      break;
+    case 'priority-desc':
+      sorted.sort((a, b) => {
+        const rankA = PRIORITY_DESC_ORDER[a.priority] || 99;
+        const rankB = PRIORITY_DESC_ORDER[b.priority] || 99;
+        if (rankA !== rankB) return rankA - rankB;
+        return (a.position || 0) - (b.position || 0);
+      });
+      break;
+    case 'priority-asc':
+      sorted.sort((a, b) => {
+        const rankA = PRIORITY_ASC_ORDER[a.priority] || 99;
+        const rankB = PRIORITY_ASC_ORDER[b.priority] || 99;
+        if (rankA !== rankB) return rankA - rankB;
+        return (a.position || 0) - (b.position || 0);
+      });
+      break;
+    case 'text-asc':
+      sorted.sort((a, b) => a.text.localeCompare(b.text, undefined, { sensitivity: 'base' }));
+      break;
+    case 'text-desc':
+      sorted.sort((a, b) => b.text.localeCompare(a.text, undefined, { sensitivity: 'base' }));
+      break;
+    case 'status': {
+      const statusOrder = { open: 1, completed: 2, deleted: 3 };
+      sorted.sort((a, b) => (statusOrder[a.status] || 99) - (statusOrder[b.status] || 99));
+      break;
+    }
+    case 'created-desc':
+      sorted.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      break;
+    case 'created-asc':
+      sorted.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+      break;
+  }
+  return sorted;
+}
+
 export const useListStore = defineStore('lists', {
   state: () => ({
     isLoaded: false,
@@ -30,7 +81,7 @@ export const useListStore = defineStore('lists', {
     isSetupModalOpen: false,
     isImportModalOpen: false,
     isSettingsModalOpen: false,
-    sortMode: 'custom', // 'custom' | 'text-asc' | 'text-desc' | 'status' | 'created-desc' | 'created-asc'
+    sortMode: 'custom', // 'custom' | 'priority-desc' | 'priority-asc' | 'text-asc' | 'text-desc' | 'status' | 'created-desc' | 'created-asc'
     showDeleted: false,
     searchQuery: '',
     activeTargetFolderId: null,
@@ -128,39 +179,12 @@ export const useListStore = defineStore('lists', {
         return true;
       });
 
-      const sortItems = (items) => {
-        const sorted = [...items];
-        switch (state.sortMode) {
-          case 'custom':
-            sorted.sort((a, b) => (a.position || 0) - (b.position || 0));
-            break;
-          case 'text-asc':
-            sorted.sort((a, b) => a.text.localeCompare(b.text, undefined, { sensitivity: 'base' }));
-            break;
-          case 'text-desc':
-            sorted.sort((a, b) => b.text.localeCompare(a.text, undefined, { sensitivity: 'base' }));
-            break;
-          case 'status': {
-            const statusOrder = { open: 1, completed: 2, deleted: 3 };
-            sorted.sort((a, b) => (statusOrder[a.status] || 99) - (statusOrder[b.status] || 99));
-            break;
-          }
-          case 'created-desc':
-            sorted.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-            break;
-          case 'created-asc':
-            sorted.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-            break;
-        }
-        return sorted;
-      };
-
       const folderMap = new Map();
       for (const f of list.folders) {
         folderMap.set(f.id, {
           ...f,
           parentId: f.parentId || null,
-          items: sortItems(filtered.filter(i => i.folderId === f.id)),
+          items: sortItemList(filtered.filter(i => i.folderId === f.id), state.sortMode),
           children: []
         });
       }
@@ -206,30 +230,7 @@ export const useListStore = defineStore('lists', {
         return true;
       });
 
-      const items = [...filtered];
-      switch (state.sortMode) {
-        case 'custom':
-          items.sort((a, b) => (a.position || 0) - (b.position || 0));
-          break;
-        case 'text-asc':
-          items.sort((a, b) => a.text.localeCompare(b.text, undefined, { sensitivity: 'base' }));
-          break;
-        case 'text-desc':
-          items.sort((a, b) => b.text.localeCompare(a.text, undefined, { sensitivity: 'base' }));
-          break;
-        case 'status': {
-          const statusOrder = { open: 1, completed: 2, deleted: 3 };
-          items.sort((a, b) => (statusOrder[a.status] || 99) - (statusOrder[b.status] || 99));
-          break;
-        }
-        case 'created-desc':
-          items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-          break;
-        case 'created-asc':
-          items.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-          break;
-      }
-      return items;
+      return sortItemList(filtered, state.sortMode);
     },
 
     activeListItems: (state) => {
@@ -255,33 +256,6 @@ export const useListStore = defineStore('lists', {
         return true;
       });
 
-      const sortItems = (items) => {
-        const sorted = [...items];
-        switch (state.sortMode) {
-          case 'custom':
-            sorted.sort((a, b) => (a.position || 0) - (b.position || 0));
-            break;
-          case 'text-asc':
-            sorted.sort((a, b) => a.text.localeCompare(b.text, undefined, { sensitivity: 'base' }));
-            break;
-          case 'text-desc':
-            sorted.sort((a, b) => b.text.localeCompare(a.text, undefined, { sensitivity: 'base' }));
-            break;
-          case 'status': {
-            const statusOrder = { open: 1, completed: 2, deleted: 3 };
-            sorted.sort((a, b) => (statusOrder[a.status] || 99) - (statusOrder[b.status] || 99));
-            break;
-          }
-          case 'created-desc':
-            sorted.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-            break;
-          case 'created-asc':
-            sorted.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-            break;
-        }
-        return sorted;
-      };
-
       const folders = Array.isArray(list.folders)
         ? [...list.folders].sort((a, b) => (a.position || 0) - (b.position || 0))
         : [];
@@ -290,14 +264,14 @@ export const useListStore = defineStore('lists', {
         return [
           {
             folder: null,
-            items: sortItems(filtered)
+            items: sortItemList(filtered, state.sortMode)
           }
         ];
       }
 
       const groups = folders.map(f => ({
         folder: f,
-        items: sortItems(filtered.filter(i => i.folderId === f.id))
+        items: sortItemList(filtered.filter(i => i.folderId === f.id), state.sortMode)
       }));
 
       const knownFolderIds = new Set(folders.map(f => f.id));
@@ -305,7 +279,7 @@ export const useListStore = defineStore('lists', {
       if (unassigned.length > 0) {
         groups.unshift({
           folder: null,
-          items: sortItems(unassigned)
+          items: sortItemList(unassigned, state.sortMode)
         });
       }
 
@@ -329,33 +303,7 @@ export const useListStore = defineStore('lists', {
         return true;
       });
 
-      // Sort copy based on selected mode
-      const items = [...filtered];
-
-      switch (state.sortMode) {
-        case 'custom':
-          items.sort((a, b) => (a.position || 0) - (b.position || 0));
-          break;
-        case 'text-asc':
-          items.sort((a, b) => a.text.localeCompare(b.text, undefined, { sensitivity: 'base' }));
-          break;
-        case 'text-desc':
-          items.sort((a, b) => b.text.localeCompare(a.text, undefined, { sensitivity: 'base' }));
-          break;
-        case 'status': {
-          const statusOrder = { open: 1, completed: 2, deleted: 3 };
-          items.sort((a, b) => (statusOrder[a.status] || 99) - (statusOrder[b.status] || 99));
-          break;
-        }
-        case 'created-desc':
-          items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-          break;
-        case 'created-asc':
-          items.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-          break;
-      }
-
-      return items;
+      return sortItemList(filtered, state.sortMode);
     },
 
     maskedPhrase: (state) => {
@@ -433,6 +381,7 @@ export const useListStore = defineStore('lists', {
             id: generateUUID(),
             text: 'Swipe right to complete this item ➡️',
             details: '',
+            priority: null,
             status: 'open',
             position: 1,
             createdAt: now,
@@ -442,6 +391,7 @@ export const useListStore = defineStore('lists', {
             id: generateUUID(),
             text: 'Swipe right again to soft-delete 🗑️',
             details: '',
+            priority: null,
             status: 'open',
             position: 2,
             createdAt: now + 1,
@@ -451,6 +401,7 @@ export const useListStore = defineStore('lists', {
             id: generateUUID(),
             text: 'Swipe left to revert status ⬅️',
             details: '',
+            priority: null,
             status: 'completed',
             position: 3,
             createdAt: now + 2,
@@ -460,6 +411,7 @@ export const useListStore = defineStore('lists', {
             id: generateUUID(),
             text: 'Sync across devices with the same shared phrase ⚡',
             details: '',
+            priority: null,
             status: 'open',
             position: 4,
             createdAt: now + 3,
@@ -630,6 +582,7 @@ export const useListStore = defineStore('lists', {
         id: generateUUID(),
         text: item.text,
         details: item.details || '',
+        priority: normalizePriority(item.priority),
         folderId: item.folderId && folderMap.has(item.folderId) ? folderMap.get(item.folderId) : null,
         status: 'open',
         position: idx + 1,
@@ -943,6 +896,7 @@ export const useListStore = defineStore('lists', {
         id: generateUUID(),
         text: trimmed,
         details: '',
+        priority: null,
         folderId: targetFolderId || null,
         status: 'open',
         position: maxPosition + 1,
@@ -987,6 +941,7 @@ export const useListStore = defineStore('lists', {
           id: generateUUID(),
           text: line,
           details: '',
+          priority: null,
           folderId: targetFolderId || null,
           status: 'open',
           position: currentPosition,
@@ -1011,7 +966,7 @@ export const useListStore = defineStore('lists', {
       this.isImportModalOpen = false;
     },
 
-    async updateItem(listId, itemId, { text, details, folderId }) {
+    async updateItem(listId, itemId, { text, details, folderId, priority }) {
       const trimmedText = (text || '').trim();
       if (!trimmedText) return;
 
@@ -1023,14 +978,21 @@ export const useListStore = defineStore('lists', {
 
       const trimmedDetails = details !== undefined ? (details || '').trim() : (item.details || '');
       const targetFolderId = folderId !== undefined ? (folderId || null) : (item.folderId || null);
+      const targetPriority = priority !== undefined ? normalizePriority(priority) : normalizePriority(item.priority);
 
-      if (item.text === trimmedText && (item.details || '') === trimmedDetails && (item.folderId || null) === targetFolderId) {
+      if (
+        item.text === trimmedText &&
+        (item.details || '') === trimmedDetails &&
+        (item.folderId || null) === targetFolderId &&
+        normalizePriority(item.priority) === targetPriority
+      ) {
         return;
       }
 
       item.text = trimmedText;
       item.details = trimmedDetails;
       item.folderId = targetFolderId;
+      item.priority = targetPriority;
       item.updatedAt = Date.now();
       list.updatedAt = item.updatedAt;
 
@@ -1350,7 +1312,10 @@ export const useListStore = defineStore('lists', {
 
           const localItem = localList.items.find(i => i.id === remoteItem.id);
           if (!localItem) {
-            localList.items.push(remoteItem);
+            localList.items.push({
+              ...remoteItem,
+              priority: normalizePriority(remoteItem.priority)
+            });
             if (remoteItem.updatedAt > localList.updatedAt) {
               localList.updatedAt = remoteItem.updatedAt;
             }
@@ -1359,6 +1324,7 @@ export const useListStore = defineStore('lists', {
             if (this.isRemoteWinning(remoteItem.updatedAt, remoteItem.id, localItem.updatedAt, localItem.id)) {
               localItem.text = remoteItem.text;
               localItem.details = remoteItem.details || '';
+              localItem.priority = normalizePriority(remoteItem.priority);
               localItem.folderId = remoteItem.folderId || null;
               localItem.status = remoteItem.status;
               localItem.position = remoteItem.position;
@@ -1420,12 +1386,16 @@ export const useListStore = defineStore('lists', {
       for (const remoteItem of remoteItems) {
         const localItem = localList.items.find(i => i.id === remoteItem.id);
         if (!localItem) {
-          localList.items.push(remoteItem);
+          localList.items.push({
+            ...remoteItem,
+            priority: normalizePriority(remoteItem.priority)
+          });
           changed = true;
         } else {
           if (this.isRemoteWinning(remoteItem.updatedAt, remoteItem.id, localItem.updatedAt, localItem.id)) {
             localItem.text = remoteItem.text;
             localItem.details = remoteItem.details || '';
+            localItem.priority = normalizePriority(remoteItem.priority);
             localItem.folderId = remoteItem.folderId || null;
             localItem.status = remoteItem.status;
             localItem.position = remoteItem.position;

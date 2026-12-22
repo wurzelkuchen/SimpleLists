@@ -524,9 +524,9 @@ function handleUpdateText(itemId, newText) {
   }
 }
 
-function handleUpdateItem(itemId, { text, details, folderId }) {
+function handleUpdateItem(itemId, { text, details, folderId, priority }) {
   if (store.activeList) {
-    store.updateItem(store.activeList.id, itemId, { text, details, folderId });
+    store.updateItem(store.activeList.id, itemId, { text, details, folderId, priority });
   }
 }
 

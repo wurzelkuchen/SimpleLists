@@ -120,6 +120,25 @@
             ></textarea>
           </div>
 
+          <div>
+            <label class="block text-[10px] font-bold uppercase tracking-wider text-[#49454F] mb-1">
+              Priority (Optional)
+            </label>
+            <div class="grid grid-cols-4 gap-1.5">
+              <button
+                v-for="opt in PRIORITY_OPTIONS"
+                :key="opt.key"
+                type="button"
+                @click.stop="editPriority = opt.value"
+                class="flex items-center justify-center space-x-1.5 py-1.5 px-2 rounded-xl border text-xs font-semibold transition-all active:scale-95"
+                :class="editPriority === opt.value ? opt.activeClass : 'bg-white border-[#CAC4D0] text-[#49454F] hover:bg-[#F3F0F7]'"
+              >
+                <span v-if="opt.dotClass" class="w-1.5 h-1.5 rounded-full shrink-0" :class="opt.dotClass"></span>
+                <span>{{ opt.label }}</span>
+              </button>
+            </div>
+          </div>
+
           <div v-if="folders && folders.length > 0">
             <label class="block text-[10px] font-bold uppercase tracking-wider text-[#49454F] mb-1">
               Folder / Section
@@ -198,11 +217,24 @@
         </div>
       </div>
 
-      <!-- Quick status badge or delete tag -->
+      <!-- Quick status badge, subtle priority tag, or delete tag -->
       <div 
-        class="flex items-center space-x-1 shrink-0"
+        class="flex items-center space-x-1.5 shrink-0"
         :class="{ 'mt-0.5': isMultiline }"
       >
+        <span
+          v-if="!isEditing && priorityMeta"
+          :title="`Priority: ${priorityMeta.label}`"
+          class="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-md border text-[10px] font-medium tracking-wide transition-opacity"
+          :class="[
+            priorityMeta.badgeClass,
+            item.status !== 'open' ? 'opacity-45' : 'opacity-85'
+          ]"
+          data-test="item-priority-badge"
+        >
+          <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="priorityMeta.dotClass"></span>
+          <span>{{ priorityMeta.shortLabel }}</span>
+        </span>
         <span 
           v-if="item.status === 'deleted'" 
           class="text-[10px] uppercase font-bold tracking-wider text-red-700 bg-red-100 border border-red-300 px-2 py-0.5 rounded-full"
@@ -242,9 +274,64 @@ const props = defineProps({
   }
 });
 
+const PRIORITY_OPTIONS = [
+  {
+    key: 'none',
+    value: null,
+    label: 'None',
+    dotClass: null,
+    activeClass: 'bg-[#E8DEF8] border-[#6750A4] text-[#21005D] shadow-sm'
+  },
+  {
+    key: 'low',
+    value: 'low',
+    label: 'Low',
+    dotClass: 'bg-sky-400',
+    activeClass: 'bg-sky-50 border-sky-400 text-sky-800 shadow-sm'
+  },
+  {
+    key: 'medium',
+    value: 'medium',
+    label: 'Medium',
+    dotClass: 'bg-amber-400',
+    activeClass: 'bg-amber-50 border-amber-400 text-amber-800 shadow-sm'
+  },
+  {
+    key: 'high',
+    value: 'high',
+    label: 'High',
+    dotClass: 'bg-rose-400',
+    activeClass: 'bg-rose-50 border-rose-400 text-rose-800 shadow-sm'
+  }
+];
+
+const PRIORITY_META = {
+  low: {
+    label: 'Low',
+    shortLabel: 'Low',
+    dotClass: 'bg-sky-400',
+    badgeClass: 'bg-sky-50/70 text-sky-700 border-sky-200/70'
+  },
+  medium: {
+    label: 'Medium',
+    shortLabel: 'Med',
+    dotClass: 'bg-amber-400',
+    badgeClass: 'bg-amber-50/70 text-amber-700 border-amber-200/70'
+  },
+  high: {
+    label: 'High',
+    shortLabel: 'High',
+    dotClass: 'bg-rose-400',
+    badgeClass: 'bg-rose-50/70 text-rose-700 border-rose-200/70'
+  }
+};
+
 const emit = defineEmits(['update-status', 'update-text', 'update-item', 'move']);
 
 const hasDetails = computed(() => !!(props.item.details && props.item.details.trim()));
+const priorityMeta = computed(() => {
+  return props.item.priority ? (PRIORITY_META[props.item.priority] || null) : null;
+});
 const itemFolder = computed(() => {
   if (!props.item.folderId || !props.folders || props.folders.length === 0) return null;
   return props.folders.find(folder => folder.id === props.item.folderId) || null;
@@ -257,6 +344,7 @@ const isMultiline = computed(() => isEditing.value || hasDetails.value || !!item
 const isEditing = ref(false);
 const editText = ref('');
 const editDetails = ref('');
+const editPriority = ref(null);
 const editFolderId = ref(null);
 const editInput = ref(null);
 const detailsInput = ref(null);
@@ -265,6 +353,7 @@ const cardSurface = ref(null);
 function startEdit() {
   editText.value = props.item.text;
   editDetails.value = props.item.details || '';
+  editPriority.value = props.item.priority || null;
   editFolderId.value = props.item.folderId || null;
   isEditing.value = true;
   nextTick(() => {
@@ -293,12 +382,14 @@ function saveEdit() {
 
   const textChanged = trimmedText !== props.item.text;
   const detailsChanged = trimmedDetails !== (props.item.details || '');
+  const priorityChanged = (editPriority.value || null) !== (props.item.priority || null);
   const folderChanged = (editFolderId.value || null) !== (props.item.folderId || null);
 
-  if (textChanged || detailsChanged || folderChanged) {
+  if (textChanged || detailsChanged || priorityChanged || folderChanged) {
     emit('update-item', {
       text: trimmedText,
       details: trimmedDetails,
+      priority: editPriority.value || null,
       folderId: editFolderId.value || null
     });
     emit('update-text', trimmedText);
@@ -310,6 +401,7 @@ function cancelEdit() {
   isEditing.value = false;
   editText.value = props.item.text;
   editDetails.value = props.item.details || '';
+  editPriority.value = props.item.priority || null;
   editFolderId.value = props.item.folderId || null;
 }
 

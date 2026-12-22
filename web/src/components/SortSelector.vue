@@ -84,6 +84,18 @@ const sortOptions = [
     icon: '↕️'
   },
   {
+    id: 'priority-desc',
+    label: 'Priority: High to Low',
+    desc: 'High, Medium, Low, then unset items',
+    icon: '🔺'
+  },
+  {
+    id: 'priority-asc',
+    label: 'Priority: Low to High',
+    desc: 'Low, Medium, High, then unset items',
+    icon: '🔻'
+  },
+  {
     id: 'text-asc',
     label: 'Text: A to Z',
     desc: 'Alphabetical order',
