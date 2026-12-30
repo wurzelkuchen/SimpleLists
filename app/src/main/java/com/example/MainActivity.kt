@@ -4,11 +4,13 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.ViewGroup
+import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -16,6 +18,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
@@ -58,6 +61,38 @@ class MainActivity : ComponentActivity() {
 
   // File Chooser state for <input type="file"> support in WebView
   var filePathCallback: ValueCallback<Array<Uri>>? = null
+
+  // Pending WebView camera permission request for QR code scanning
+  var pendingWebPermissionRequest: PermissionRequest? = null
+
+  val cameraPermissionLauncher = registerForActivityResult(
+    ActivityResultContracts.RequestPermission()
+  ) { granted ->
+    val req = pendingWebPermissionRequest
+    pendingWebPermissionRequest = null
+    if (req != null) {
+      if (granted) {
+        req.grant(req.resources)
+      } else {
+        req.deny()
+      }
+    }
+  }
+
+  fun handleWebCameraPermissionRequest(request: PermissionRequest) {
+    val hasCamera = ContextCompat.checkSelfPermission(
+      this,
+      Manifest.permission.CAMERA
+    ) == PackageManager.PERMISSION_GRANTED
+
+    if (hasCamera) {
+      request.grant(request.resources)
+    } else {
+      pendingWebPermissionRequest?.deny()
+      pendingWebPermissionRequest = request
+      cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+  }
 
   val fileChooserLauncher = registerForActivityResult(
     ActivityResultContracts.StartActivityForResult()
@@ -326,6 +361,24 @@ fun SimpleListsWebView(
         addJavascriptInterface(AndroidBridge(activity, this), "Android")
 
         webChromeClient = object : WebChromeClient() {
+          override fun onPermissionRequest(request: PermissionRequest?) {
+            if (request == null) return
+            val needsVideo = request.resources?.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE) == true
+            if (needsVideo) {
+              activity.runOnUiThread {
+                activity.handleWebCameraPermissionRequest(request)
+              }
+            } else {
+              request.deny()
+            }
+          }
+
+          override fun onPermissionRequestCanceled(request: PermissionRequest?) {
+            if (activity.pendingWebPermissionRequest == request) {
+              activity.pendingWebPermissionRequest = null
+            }
+          }
+
           override fun onConsoleMessage(consoleMessage: android.webkit.ConsoleMessage?): Boolean {
             android.util.Log.d(
               "SimpleListsWebView",

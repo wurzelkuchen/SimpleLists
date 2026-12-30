@@ -4,11 +4,14 @@ import {
   dbGetAllLists,
   dbSaveList,
   dbSaveAllLists,
+  dbDeleteList,
   dbGetConfig,
   dbSetConfig,
   dbRemoveConfig
 } from '../services/db.js';
 import { syncEngine } from '../services/webrtc.js';
+import { serverSync, normalizeServerUrl } from '../services/serverSync.js';
+import { encodePairingPayload } from '../services/pairing.js';
 import { syncLogger } from '../services/logger.js';
 import { CONFIG } from '../config.js';
 import { parseImportLines } from '../services/importUtils.js';
@@ -93,6 +96,11 @@ export const useListStore = defineStore('lists', {
     sharedPhrase: '',
     roomCredentials: null,
     signalingUrl: CONFIG.DEFAULT_SIGNALING_URL,
+    serverUrl: '',
+    p2pEnabled: true,
+    usePublicRelay: true,
+    lastServerSyncAt: null,
+    pendingServerChanges: 0,
     
     // UI States
     isSidebarOpen: false,
@@ -104,13 +112,26 @@ export const useListStore = defineStore('lists', {
     searchQuery: '',
     activeTargetFolderId: null,
     
-    // Sync status
+    // P2P Sync status
     syncState: {
       status: 'disconnected',
       peerCount: 0,
       connectedPeers: [],
       myPeerId: '',
       roomId: ''
+    },
+
+    // Persistent Server Sync status
+    serverState: {
+      configured: false,
+      serverUrl: '',
+      status: 'unconfigured', // 'unconfigured' | 'connecting' | 'connected' | 'unreachable' | 'auth_error'
+      error: null,
+      serverVersion: null,
+      serverListCount: null,
+      lastSyncAt: null,
+      clockDriftMs: 0,
+      mixedContentWarning: false
     }
   }),
 
@@ -130,15 +151,20 @@ export const useListStore = defineStore('lists', {
     activeListFolders: (state) => {
       const list = state.lists.find(l => l.id === state.activeListId);
       if (!list || !Array.isArray(list.folders)) return [];
-      return [...list.folders].sort((a, b) => (a.position || 0) - (b.position || 0));
+      return list.folders
+        .filter(f => f.status !== 'deleted')
+        .sort((a, b) => (a.position || 0) - (b.position || 0));
     },
 
     activeListFoldersWithHierarchy: (state) => {
       const list = state.lists.find(l => l.id === state.activeListId);
       if (!list || !Array.isArray(list.folders) || list.folders.length === 0) return [];
 
+      const activeFolders = list.folders.filter(f => f.status !== 'deleted');
+      if (activeFolders.length === 0) return [];
+
       const folderMap = new Map();
-      for (const f of list.folders) {
+      for (const f of activeFolders) {
         folderMap.set(f.id, { ...f, parentId: f.parentId || null, children: [] });
       }
 
@@ -199,6 +225,7 @@ export const useListStore = defineStore('lists', {
 
       const folderMap = new Map();
       for (const f of list.folders) {
+        if (f.status === 'deleted') continue;
         folderMap.set(f.id, {
           ...f,
           parentId: f.parentId || null,
@@ -231,7 +258,7 @@ export const useListStore = defineStore('lists', {
       const list = state.lists.find(l => l.id === state.activeListId);
       if (!list || !Array.isArray(list.items)) return [];
 
-      const knownFolderIds = new Set((list.folders || []).map(f => f.id));
+      const knownFolderIds = new Set((list.folders || []).filter(f => f.status !== 'deleted').map(f => f.id));
       let filtered = list.items.filter(item => {
         if (!state.showDeleted && item.status === 'deleted') {
           return false;
@@ -275,7 +302,7 @@ export const useListStore = defineStore('lists', {
       });
 
       const folders = Array.isArray(list.folders)
-        ? [...list.folders].sort((a, b) => (a.position || 0) - (b.position || 0))
+        ? list.folders.filter(f => f.status !== 'deleted').sort((a, b) => (a.position || 0) - (b.position || 0))
         : [];
 
       if (folders.length === 0) {
@@ -333,7 +360,7 @@ export const useListStore = defineStore('lists', {
 
   actions: {
     async initApp() {
-      // 1. Listen for WebRTC status & incoming DataChannel sync messages
+      // 1. Listen for WebRTC P2P & Persistent Server Sync events
       syncEngine.onStatusChange((info) => {
         this.syncState = info;
       });
@@ -342,14 +369,52 @@ export const useListStore = defineStore('lists', {
         this.handlePeerMessage(msg, fromPeerId);
       });
 
+      serverSync.onStatusChange((info) => {
+        this.serverState = info;
+        if (info.lastSyncAt && (!this.lastServerSyncAt || info.lastSyncAt > this.lastServerSyncAt)) {
+          this.lastServerSyncAt = info.lastSyncAt;
+        }
+      });
+
+      serverSync.onMessage((msg) => {
+        this.handleServerMessage(msg);
+      });
+
       // 2. Load stored configuration
       const storedPhrase = await dbGetConfig('sharedPhrase');
       const storedSignalingUrl = await dbGetConfig('signalingUrl');
+      const storedServerUrl = await dbGetConfig('serverUrl');
+      const storedP2pEnabled = await dbGetConfig('p2pEnabled');
+      const storedUsePublicRelay = await dbGetConfig('usePublicRelay');
+      const storedLastServerSyncAt = await dbGetConfig('lastServerSyncAt');
+      const storedPendingServerChanges = await dbGetConfig('pendingServerChanges');
       const storedActiveListId = await dbGetConfig('activeListId');
       const storedSortMode = await dbGetConfig('sortMode');
 
       if (storedSignalingUrl) {
         this.signalingUrl = storedSignalingUrl;
+      }
+
+      if (typeof storedServerUrl === 'string') {
+        this.serverUrl = normalizeServerUrl(storedServerUrl);
+      } else if (storedSignalingUrl && storedSignalingUrl !== 'public' && !storedSignalingUrl.includes('ntfy.sh')) {
+        // Seamless migration from legacy custom signalingUrl -> unified serverUrl
+        this.serverUrl = normalizeServerUrl(storedSignalingUrl);
+        await dbSetConfig('serverUrl', this.serverUrl);
+      }
+
+      if (typeof storedP2pEnabled === 'boolean') {
+        this.p2pEnabled = storedP2pEnabled;
+      }
+      if (typeof storedUsePublicRelay === 'boolean') {
+        this.usePublicRelay = storedUsePublicRelay;
+      }
+      if (typeof storedLastServerSyncAt === 'number') {
+        this.lastServerSyncAt = storedLastServerSyncAt;
+        serverSync.setLastSyncAt(storedLastServerSyncAt);
+      }
+      if (typeof storedPendingServerChanges === 'number') {
+        this.pendingServerChanges = storedPendingServerChanges;
       }
       if (storedSortMode) {
         this.sortMode = storedSortMode;
@@ -391,6 +456,7 @@ export const useListStore = defineStore('lists', {
         id: generateUUID(),
         name: 'My Tasks',
         status: 'active',
+        isSample: true,
         createdAt: now,
         updatedAt: now,
         folders: [],
@@ -452,9 +518,12 @@ export const useListStore = defineStore('lists', {
 
     async resetPhrase() {
       syncEngine.disconnect();
+      serverSync.disconnect();
       this.sharedPhrase = '';
       this.roomCredentials = null;
+      this.pendingServerChanges = 0;
       await dbRemoveConfig('sharedPhrase');
+      await dbSetConfig('pendingServerChanges', 0);
       this.isSetupModalOpen = true;
       this.isSettingsModalOpen = false;
     },
@@ -462,22 +531,121 @@ export const useListStore = defineStore('lists', {
     async updateSignalingUrl(newUrl) {
       const trimmed = (newUrl || '').trim();
       if (!trimmed) return;
-      this.signalingUrl = trimmed;
-      await dbSetConfig('signalingUrl', trimmed);
-      if (this.roomCredentials) {
-        syncEngine.disconnect();
-        syncEngine.connect(this.roomCredentials.roomId, this.signalingUrl);
+      if (trimmed === 'public') {
+        await this.updateSyncSettings({
+          serverUrl: this.serverUrl,
+          p2pEnabled: true,
+          usePublicRelay: true
+        });
+      } else {
+        await this.updateSyncSettings({
+          serverUrl: trimmed,
+          p2pEnabled: this.p2pEnabled,
+          usePublicRelay: this.usePublicRelay
+        });
       }
+    },
+
+    async updateSyncSettings({ serverUrl, p2pEnabled, usePublicRelay }) {
+      const normalized = serverUrl !== undefined ? normalizeServerUrl(serverUrl) : this.serverUrl;
+      this.serverUrl = normalized;
+      if (typeof p2pEnabled === 'boolean') this.p2pEnabled = p2pEnabled;
+      if (typeof usePublicRelay === 'boolean') this.usePublicRelay = usePublicRelay;
+
+      // Keep legacy signalingUrl field aligned for diagnostics
+      this.signalingUrl = this.usePublicRelay ? 'public' : (this.serverUrl || 'public');
+
+      await dbSetConfig('serverUrl', this.serverUrl);
+      await dbSetConfig('p2pEnabled', this.p2pEnabled);
+      await dbSetConfig('usePublicRelay', this.usePublicRelay);
+      await dbSetConfig('signalingUrl', this.signalingUrl);
+
+      if (this.roomCredentials) {
+        this.startSyncServices();
+      } else {
+        serverSync.disconnect();
+        syncEngine.disconnect();
+      }
+    },
+
+    async applyPairingConfig({ phrase, serverUrl, p2pEnabled, usePublicRelay }) {
+      const trimmedPhrase = (phrase || '').trim();
+      if (trimmedPhrase) {
+        this.sharedPhrase = trimmedPhrase;
+        await dbSetConfig('sharedPhrase', trimmedPhrase);
+      }
+
+      const normalized = normalizeServerUrl(serverUrl || '');
+      this.serverUrl = normalized;
+      if (typeof p2pEnabled === 'boolean') this.p2pEnabled = p2pEnabled;
+      if (typeof usePublicRelay === 'boolean') this.usePublicRelay = usePublicRelay;
+      this.signalingUrl = this.usePublicRelay ? 'public' : (this.serverUrl || 'public');
+
+      await dbSetConfig('serverUrl', this.serverUrl);
+      await dbSetConfig('p2pEnabled', this.p2pEnabled);
+      await dbSetConfig('usePublicRelay', this.usePublicRelay);
+      await dbSetConfig('signalingUrl', this.signalingUrl);
+
+      if (this.sharedPhrase) {
+        await this.startSyncWithPhrase(this.sharedPhrase);
+        this.isSetupModalOpen = false;
+      }
+      return true;
+    },
+
+    getPairingCode() {
+      return encodePairingPayload({
+        phrase: this.sharedPhrase,
+        serverUrl: this.serverUrl,
+        p2pEnabled: this.p2pEnabled,
+        usePublicRelay: this.usePublicRelay
+      });
     },
 
     async startSyncWithPhrase(phrase) {
       try {
         const credentials = await deriveRoomCredentials(phrase);
         this.roomCredentials = credentials;
-        syncEngine.connect(credentials.roomId, this.signalingUrl);
+        this.startSyncServices();
       } catch (err) {
         console.error('Failed to derive credentials and connect:', err);
       }
+    },
+
+    startSyncServices() {
+      if (!this.roomCredentials) return;
+
+      // 1. Persistent Sync Server (if a URL is configured — completely network-agnostic)
+      if (this.serverUrl) {
+        serverSync.connect({
+          serverUrl: this.serverUrl,
+          roomId: this.roomCredentials.roomId,
+          authToken: this.roomCredentials.roomAuthToken,
+          peerId: syncEngine.myPeerId
+        });
+      } else {
+        serverSync.disconnect();
+      }
+
+      // 2. P2P WebRTC Mesh (runs in parallel when enabled)
+      syncEngine.disconnect();
+      if (this.p2pEnabled) {
+        if (this.usePublicRelay) {
+          syncEngine.connect(this.roomCredentials.roomId, 'public');
+        } else if (this.serverUrl) {
+          syncEngine.connect(this.roomCredentials.roomId, this.serverUrl);
+        }
+      }
+    },
+
+    clearSampleFlag(list) {
+      if (list && list.isSample) {
+        delete list.isSample;
+      }
+    },
+
+    getSyncableLists() {
+      return this.lists.filter(l => !l.isSample);
     },
 
     setActiveList(listId) {
@@ -530,6 +698,7 @@ export const useListStore = defineStore('lists', {
       const list = this.lists.find(l => l.id === listId);
       if (!list) return;
 
+      this.clearSampleFlag(list);
       list.name = trimmed;
       list.updatedAt = Date.now();
 
@@ -548,6 +717,7 @@ export const useListStore = defineStore('lists', {
       if (!list) return;
 
       const now = Date.now();
+      this.clearSampleFlag(list);
       list.status = 'deleted';
       list.updatedAt = now;
 
@@ -573,19 +743,22 @@ export const useListStore = defineStore('lists', {
 
       const now = Date.now();
       const folderMap = new Map();
-      const copiedFolders = (source.folders || []).map((f, idx) => {
-        const newFolderId = generateUUID();
-        folderMap.set(f.id, newFolderId);
-        return {
-          id: newFolderId,
-          name: f.name,
-          originalParentId: f.parentId || null,
-          position: f.position || (idx + 1),
-          isCollapsed: !!f.isCollapsed,
-          createdAt: now + idx,
-          updatedAt: now + idx
-        };
-      });
+      const copiedFolders = (source.folders || [])
+        .filter(f => f.status !== 'deleted')
+        .map((f, idx) => {
+          const newFolderId = generateUUID();
+          folderMap.set(f.id, newFolderId);
+          return {
+            id: newFolderId,
+            name: f.name,
+            originalParentId: f.parentId || null,
+            position: f.position || (idx + 1),
+            isCollapsed: !!f.isCollapsed,
+            status: 'active',
+            createdAt: now + idx,
+            updatedAt: now + idx
+          };
+        });
 
       for (const f of copiedFolders) {
         f.parentId = f.originalParentId && folderMap.has(f.originalParentId)
@@ -647,6 +820,7 @@ export const useListStore = defineStore('lists', {
       }
 
       if (changed) {
+        this.clearSampleFlag(list);
         list.updatedAt = now;
         await dbSaveList(list);
         this.broadcastMutation({
@@ -674,7 +848,7 @@ export const useListStore = defineStore('lists', {
       while (queue.length > 0) {
         const currentId = queue.shift();
         for (const f of list.folders) {
-          if (f.parentId === currentId && !descendants.has(f.id)) {
+          if (f.status !== 'deleted' && f.parentId === currentId && !descendants.has(f.id)) {
             descendants.add(f.id);
             queue.push(f.id);
           }
@@ -695,8 +869,9 @@ export const useListStore = defineStore('lists', {
       }
 
       const now = Date.now();
+      this.clearSampleFlag(list);
       const targetParentId = parentId || null;
-      const siblings = list.folders.filter(f => (f.parentId || null) === targetParentId);
+      const siblings = list.folders.filter(f => f.status !== 'deleted' && (f.parentId || null) === targetParentId);
       const maxPosition = siblings.reduce((max, f) => Math.max(max, f.position || 0), 0);
 
       const newFolder = {
@@ -705,6 +880,7 @@ export const useListStore = defineStore('lists', {
         parentId: targetParentId,
         position: maxPosition + 1,
         isCollapsed: false,
+        status: 'active',
         createdAt: now,
         updatedAt: now
       };
@@ -729,9 +905,10 @@ export const useListStore = defineStore('lists', {
       const list = this.lists.find(l => l.id === listId);
       if (!list || !Array.isArray(list.folders)) return;
 
-      const folder = list.folders.find(f => f.id === folderId);
+      const folder = list.folders.find(f => f.id === folderId && f.status !== 'deleted');
       if (!folder) return;
 
+      this.clearSampleFlag(list);
       folder.name = trimmed;
       folder.updatedAt = Date.now();
       list.updatedAt = folder.updatedAt;
@@ -748,7 +925,7 @@ export const useListStore = defineStore('lists', {
       const list = this.lists.find(l => l.id === listId);
       if (!list || !Array.isArray(list.folders)) return false;
 
-      const folder = list.folders.find(f => f.id === folderId);
+      const folder = list.folders.find(f => f.id === folderId && f.status !== 'deleted');
       if (!folder) return false;
 
       const targetParentId = newParentId || null;
@@ -763,14 +940,15 @@ export const useListStore = defineStore('lists', {
           console.warn('Cannot move folder into its own descendant');
           return false;
         }
-        const parentExists = list.folders.some(f => f.id === targetParentId);
+        const parentExists = list.folders.some(f => f.id === targetParentId && f.status !== 'deleted');
         if (!parentExists) return false;
       }
 
       if ((folder.parentId || null) === targetParentId) return true;
 
       const now = Date.now();
-      const siblings = list.folders.filter(f => f.id !== folderId && (f.parentId || null) === targetParentId);
+      this.clearSampleFlag(list);
+      const siblings = list.folders.filter(f => f.id !== folderId && f.status !== 'deleted' && (f.parentId || null) === targetParentId);
       const maxPosition = siblings.reduce((max, f) => Math.max(max, f.position || 0), 0);
 
       folder.parentId = targetParentId;
@@ -804,21 +982,23 @@ export const useListStore = defineStore('lists', {
       if (!list || !Array.isArray(list.folders)) return;
 
       const now = Date.now();
-      const folderToDelete = list.folders.find(f => f.id === folderId);
+      const folderToDelete = list.folders.find(f => f.id === folderId && f.status !== 'deleted');
       if (!folderToDelete) return;
 
+      this.clearSampleFlag(list);
       const fallbackParentId = folderToDelete.parentId || null;
 
-      // 1. Reparent direct child subfolders to fallbackParentId
+      // 1. Reparent direct active child subfolders to fallbackParentId
       for (const f of list.folders) {
-        if (f.parentId === folderId) {
+        if (f.status !== 'deleted' && f.parentId === folderId) {
           f.parentId = fallbackParentId;
           f.updatedAt = now;
         }
       }
 
-      // 2. Remove the folder from the list
-      list.folders = list.folders.filter(f => f.id !== folderId);
+      // 2. Soft-delete (tombstone) the folder so offline peers/server cannot resurrect it
+      folderToDelete.status = 'deleted';
+      folderToDelete.updatedAt = now;
 
       if (this.activeTargetFolderId === folderId) {
         this.activeTargetFolderId = fallbackParentId;
@@ -855,12 +1035,12 @@ export const useListStore = defineStore('lists', {
       const list = this.lists.find(l => l.id === listId);
       if (!list || !Array.isArray(list.folders)) return;
 
-      const currentFolder = list.folders.find(f => f.id === folderId);
+      const currentFolder = list.folders.find(f => f.id === folderId && f.status !== 'deleted');
       if (!currentFolder) return;
 
       const parentId = currentFolder.parentId || null;
       const siblings = list.folders
-        .filter(f => (f.parentId || null) === parentId)
+        .filter(f => f.status !== 'deleted' && (f.parentId || null) === parentId)
         .sort((a, b) => (a.position || 0) - (b.position || 0));
 
       const currentIndex = siblings.findIndex(f => f.id === folderId);
@@ -922,6 +1102,7 @@ export const useListStore = defineStore('lists', {
         updatedAt: now
       };
 
+      this.clearSampleFlag(list);
       list.items.push(newItem);
       list.updatedAt = now;
 
@@ -970,6 +1151,7 @@ export const useListStore = defineStore('lists', {
         newItems.push(item);
       });
 
+      this.clearSampleFlag(list);
       list.updatedAt = now + lines.length;
       await dbSaveList(list);
 
@@ -1007,6 +1189,7 @@ export const useListStore = defineStore('lists', {
         return;
       }
 
+      this.clearSampleFlag(list);
       item.text = trimmedText;
       item.details = trimmedDetails;
       item.folderId = targetFolderId;
@@ -1033,6 +1216,7 @@ export const useListStore = defineStore('lists', {
       const item = list.items.find(i => i.id === itemId);
       if (!item) return;
 
+      this.clearSampleFlag(list);
       item.status = newStatus;
       item.updatedAt = Date.now();
       list.updatedAt = item.updatedAt;
@@ -1066,6 +1250,7 @@ export const useListStore = defineStore('lists', {
 
       const targetItem = visibleItems[targetIndex];
 
+      this.clearSampleFlag(list);
       const now = Date.now();
       const tempPos = currentItem.position;
       currentItem.position = targetItem.position;
@@ -1088,7 +1273,7 @@ export const useListStore = defineStore('lists', {
       });
     },
 
-    // --- Deterministic LWW Synchronization Protocol ---
+    // --- Deterministic LWW Synchronization Protocol (Hybrid: Persistent Server + P2P) ---
 
     async syncNow() {
       if (this.isSyncing) return;
@@ -1096,38 +1281,136 @@ export const useListStore = defineStore('lists', {
       syncLogger.info('SYNC', 'User initiated manual sync request');
 
       try {
-        const res = syncEngine.triggerSyncNow();
-        if (this.syncState.peerCount > 0) {
-          this.broadcastSyncState();
+        let serverSynced = false;
+        if (this.serverUrl && this.roomCredentials) {
+          if (serverSync.isConnected()) {
+            serverSync.pushState(this.getSyncableLists());
+            serverSynced = true;
+          } else {
+            serverSync.triggerSyncNow();
+          }
         }
-        return res;
+
+        let res = { success: true, activePeers: 0, serverSynced };
+        if (this.p2pEnabled && this.roomCredentials) {
+          res = syncEngine.triggerSyncNow() || res;
+          if (this.syncState.peerCount > 0) {
+            this.broadcastSyncState();
+          }
+        } else if (!this.roomCredentials) {
+          res = { success: false, reason: 'no_room', activePeers: 0, serverSynced: false };
+        }
+
+        return { ...res, serverSynced };
       } finally {
         setTimeout(() => {
           this.isSyncing = false;
-        }, 1200);
+        }, 1000);
       }
     },
 
     broadcastSyncState() {
-      syncLogger.info('SYNC', `Broadcasting state snapshot (${this.lists.length} lists) to all peers`);
-      syncEngine.broadcast({
-        type: 'sync_state',
-        lists: this.lists,
-        sentAt: Date.now()
-      });
+      const syncable = this.getSyncableLists();
+      if (this.p2pEnabled) {
+        syncLogger.info('SYNC', `Broadcasting state snapshot (${syncable.length} lists) to P2P peers`);
+        syncEngine.broadcast({
+          type: 'sync_state',
+          lists: syncable,
+          sentAt: Date.now()
+        });
+      }
+      if (this.serverUrl && serverSync.isConnected()) {
+        serverSync.pushState(syncable);
+      }
     },
 
     broadcastMutation(mutation) {
       syncLogger.debug('SYNC', `Broadcasting mutation ${mutation.type}`);
-      const sentCount = syncEngine.broadcast({
-        type: 'mutation',
-        mutation,
-        sentAt: Date.now()
-      });
-      // If no peers are currently connected, trigger discovery
-      // so any active listener (e.g. always-on PC browser tab) will connect and sync the update!
-      if (sentCount === 0) {
-        syncEngine.triggerDiscovery();
+
+      // 1. Direct P2P broadcast (when P2P enabled)
+      if (this.p2pEnabled) {
+        const sentCount = syncEngine.broadcast({
+          type: 'mutation',
+          mutation,
+          sentAt: Date.now()
+        });
+        if (sentCount === 0) {
+          syncEngine.triggerDiscovery();
+        }
+      }
+
+      // 2. Persistent Sync Server push (when configured)
+      if (this.serverUrl) {
+        if (serverSync.isConnected()) {
+          serverSync.sendMutation(mutation);
+        } else {
+          this.pendingServerChanges = (this.pendingServerChanges || 0) + 1;
+          dbSetConfig('pendingServerChanges', this.pendingServerChanges).catch(() => {});
+        }
+      }
+    },
+
+    recordServerSynced() {
+      const now = Date.now();
+      this.lastServerSyncAt = now;
+      this.pendingServerChanges = 0;
+      serverSync.setLastSyncAt(now);
+      dbSetConfig('lastServerSyncAt', now).catch(() => {});
+      dbSetConfig('pendingServerChanges', 0).catch(() => {});
+    },
+
+    handleServerMessage(msg) {
+      if (!msg || !msg.type) return;
+
+      switch (msg.type) {
+        case 'server_connected': {
+          // Immediately exchange state on connect (uploads offline edits & pulls newer server data in 1 round-trip)
+          const syncable = this.getSyncableLists();
+          syncLogger.info('SERVER', `Syncing ${syncable.length} local list(s) with server...`);
+          serverSync.pushState(syncable);
+          break;
+        }
+
+        case 'server_sync_ack': {
+          if (msg.serverHadNewerData && Array.isArray(msg.lists)) {
+            syncLogger.success('SERVER', `Merged newer state from server (${msg.lists.length} lists)`);
+            this.mergeRemoteState(msg.lists);
+          } else {
+            syncLogger.success('SERVER', 'Local state synchronized with server');
+          }
+          this.recordServerSynced();
+          break;
+        }
+
+        case 'server_sync_state': {
+          if (Array.isArray(msg.lists)) {
+            syncLogger.success('SERVER', `Received state update from server (${msg.lists.length} lists)`);
+            const hasNewerLocalData = this.mergeRemoteState(msg.lists);
+            if (hasNewerLocalData) {
+              syncLogger.info('SERVER', 'Local state has newer updates -> pushing merged state back to server');
+              serverSync.pushState(this.getSyncableLists());
+            } else {
+              this.recordServerSynced();
+            }
+          }
+          break;
+        }
+
+        case 'server_mutation': {
+          if (msg.mutation) {
+            syncLogger.info('SERVER', `Applying live server mutation: ${msg.mutation.type}`);
+            this.applyRemoteMutation(msg.mutation);
+            const now = Date.now();
+            this.lastServerSyncAt = now;
+            dbSetConfig('lastServerSyncAt', now).catch(() => {});
+          }
+          break;
+        }
+
+        case 'server_mutation_ack': {
+          this.recordServerSynced();
+          break;
+        }
       }
     },
 
@@ -1136,15 +1419,16 @@ export const useListStore = defineStore('lists', {
 
       switch (msg.type) {
         case 'channel_opened':
-        case 'request_sync':
-          // Peer connected or requested sync: send our current state
-          syncLogger.info('SYNC', `Peer ${fromPeerId} requested sync state (${this.lists.length} lists)`);
+        case 'request_sync': {
+          const syncable = this.getSyncableLists();
+          syncLogger.info('SYNC', `Peer ${fromPeerId} requested sync state (${syncable.length} lists)`);
           syncEngine.sendToPeer(fromPeerId, {
             type: 'sync_state',
-            lists: this.lists,
+            lists: syncable,
             sentAt: Date.now()
           });
           break;
+        }
 
         case 'sync_state':
           if (Array.isArray(msg.lists)) {
@@ -1152,12 +1436,15 @@ export const useListStore = defineStore('lists', {
             const hasNewerLocalData = this.mergeRemoteState(msg.lists);
             if (hasNewerLocalData) {
               syncLogger.info('SYNC', `Local state has newer updates -> replying with merged state to ${fromPeerId}`);
-              // Send back updated merged state so peer gets the newer changes
               syncEngine.sendToPeer(fromPeerId, {
                 type: 'sync_state',
-                lists: this.lists,
+                lists: this.getSyncableLists(),
                 sentAt: Date.now()
               });
+            }
+            // If server is also connected, forward merged state so server stays up to date
+            if (this.serverUrl && serverSync.isConnected()) {
+              serverSync.pushState(this.getSyncableLists());
             }
           }
           break;
@@ -1166,6 +1453,10 @@ export const useListStore = defineStore('lists', {
           if (msg.mutation) {
             syncLogger.info('SYNC', `Applying remote mutation from ${fromPeerId}: ${msg.mutation.type}`);
             this.applyRemoteMutation(msg.mutation);
+            // Mirror P2P mutation to sync server if connected
+            if (this.serverUrl && serverSync.isConnected()) {
+              serverSync.sendMutation(msg.mutation);
+            }
           }
           break;
       }
@@ -1191,7 +1482,7 @@ export const useListStore = defineStore('lists', {
       switch (mutation.type) {
         case 'list_upsert': {
           const remoteList = mutation.list;
-          if (!remoteList || !remoteList.id) return;
+          if (!remoteList || !remoteList.id || remoteList.isSample) return;
           const localList = this.lists.find(l => l.id === remoteList.id);
 
           if (!localList) {
@@ -1254,7 +1545,8 @@ export const useListStore = defineStore('lists', {
           if (!localFolder) {
             localList.folders.push({
               ...remoteFolder,
-              parentId: remoteFolder.parentId || null
+              parentId: remoteFolder.parentId || null,
+              status: remoteFolder.status === 'deleted' ? 'deleted' : 'active'
             });
             if (remoteFolder.updatedAt > localList.updatedAt) {
               localList.updatedAt = remoteFolder.updatedAt;
@@ -1266,6 +1558,7 @@ export const useListStore = defineStore('lists', {
               localFolder.parentId = remoteFolder.parentId !== undefined ? remoteFolder.parentId : (localFolder.parentId || null);
               localFolder.position = remoteFolder.position;
               localFolder.isCollapsed = !!remoteFolder.isCollapsed;
+              localFolder.status = remoteFolder.status === 'deleted' ? 'deleted' : 'active';
               localFolder.updatedAt = remoteFolder.updatedAt;
               if (remoteFolder.updatedAt > localList.updatedAt) {
                 localList.updatedAt = remoteFolder.updatedAt;
@@ -1279,39 +1572,63 @@ export const useListStore = defineStore('lists', {
         case 'folder_delete': {
           const { listId, folderId, fallbackParentId, deleteItems, updatedAt } = mutation;
           const localList = this.lists.find(l => l.id === listId);
-          if (!localList || !Array.isArray(localList.folders)) return;
+          if (!localList) return;
+          if (!Array.isArray(localList.folders)) localList.folders = [];
 
+          const ts = updatedAt || Date.now();
           const deletedFolder = localList.folders.find(f => f.id === folderId);
           const resolvedParentId = fallbackParentId !== undefined
-            ? fallbackParentId
+            ? (fallbackParentId || null)
             : (deletedFolder ? (deletedFolder.parentId || null) : null);
 
-          // Reparent children to fallbackParentId
+          // Reparent active children to fallbackParentId
           for (const f of localList.folders) {
-            if (f.parentId === folderId) {
+            if (f.status !== 'deleted' && f.parentId === folderId) {
               f.parentId = resolvedParentId;
-              f.updatedAt = updatedAt || Date.now();
+              f.updatedAt = ts;
             }
           }
 
-          const folderIndex = localList.folders.findIndex(f => f.id === folderId);
-          if (folderIndex !== -1) {
-            localList.folders.splice(folderIndex, 1);
-            if (Array.isArray(localList.items)) {
-              for (const item of localList.items) {
-                if (item.folderId === folderId) {
-                  if (deleteItems) {
-                    item.status = 'deleted';
-                  } else {
-                    item.folderId = resolvedParentId;
-                  }
-                  item.updatedAt = updatedAt || Date.now();
+          if (!deletedFolder) {
+            localList.folders.push({
+              id: folderId,
+              name: '',
+              parentId: resolvedParentId,
+              position: 0,
+              isCollapsed: false,
+              status: 'deleted',
+              createdAt: ts,
+              updatedAt: ts
+            });
+            changed = true;
+          } else if (ts >= (deletedFolder.updatedAt || 0) || deletedFolder.status !== 'deleted') {
+            if (ts >= (deletedFolder.updatedAt || 0)) {
+              deletedFolder.status = 'deleted';
+              deletedFolder.updatedAt = ts;
+              changed = true;
+            }
+          }
+
+          if (this.activeTargetFolderId === folderId) {
+            this.activeTargetFolderId = resolvedParentId;
+          }
+
+          if (Array.isArray(localList.items)) {
+            for (const item of localList.items) {
+              if (item.folderId === folderId && ts >= (item.updatedAt || 0)) {
+                if (deleteItems) {
+                  item.status = 'deleted';
+                } else {
+                  item.folderId = resolvedParentId;
                 }
+                item.updatedAt = ts;
+                changed = true;
               }
             }
-            if (updatedAt && updatedAt > localList.updatedAt) {
-              localList.updatedAt = updatedAt;
-            }
+          }
+
+          if (ts > localList.updatedAt) {
+            localList.updatedAt = ts;
             changed = true;
           }
           break;
@@ -1373,16 +1690,18 @@ export const useListStore = defineStore('lists', {
         changed = true;
       }
 
-      // 2. Merge folders independently (Folder LWW)
+      // 2. Merge folders independently (Folder LWW with tombstones)
       if (!Array.isArray(localList.folders)) localList.folders = [];
       const remoteFolders = Array.isArray(remoteList.folders) ? remoteList.folders : [];
 
       for (const remoteFolder of remoteFolders) {
+        if (!remoteFolder || !remoteFolder.id) continue;
         const localFolder = localList.folders.find(f => f.id === remoteFolder.id);
         if (!localFolder) {
           localList.folders.push({
             ...remoteFolder,
-            parentId: remoteFolder.parentId || null
+            parentId: remoteFolder.parentId || null,
+            status: remoteFolder.status === 'deleted' ? 'deleted' : 'active'
           });
           changed = true;
         } else {
@@ -1391,6 +1710,7 @@ export const useListStore = defineStore('lists', {
             localFolder.parentId = remoteFolder.parentId !== undefined ? remoteFolder.parentId : (localFolder.parentId || null);
             localFolder.position = remoteFolder.position;
             localFolder.isCollapsed = !!remoteFolder.isCollapsed;
+            localFolder.status = remoteFolder.status === 'deleted' ? 'deleted' : 'active';
             localFolder.updatedAt = remoteFolder.updatedAt;
             changed = true;
           }
@@ -1402,6 +1722,7 @@ export const useListStore = defineStore('lists', {
       const remoteItems = Array.isArray(remoteList.items) ? remoteList.items : [];
 
       for (const remoteItem of remoteItems) {
+        if (!remoteItem || !remoteItem.id) continue;
         const localItem = localList.items.find(i => i.id === remoteItem.id);
         if (!localItem) {
           localList.items.push({
@@ -1430,7 +1751,21 @@ export const useListStore = defineStore('lists', {
       let localChanged = false;
       let hasLocalNewerData = false;
 
-      for (const remoteList of remoteLists) {
+      const realRemoteLists = (remoteLists || []).filter(r => r && r.id && !r.isSample);
+
+      // Replace untouched local sample lists when real remote lists arrive
+      if (realRemoteLists.some(r => r.status !== 'deleted')) {
+        const sampleLists = this.lists.filter(l => l.isSample);
+        if (sampleLists.length > 0) {
+          this.lists = this.lists.filter(l => !l.isSample);
+          for (const sample of sampleLists) {
+            dbDeleteList(sample.id).catch(() => {});
+          }
+          localChanged = true;
+        }
+      }
+
+      for (const remoteList of realRemoteLists) {
         const localList = this.lists.find(l => l.id === remoteList.id);
         if (!localList) {
           this.lists.push(remoteList);
@@ -1444,10 +1779,19 @@ export const useListStore = defineStore('lists', {
         }
       }
 
-      // Check if local has lists unknown to remote
+      // Check if local has real lists unknown to remote
       for (const localList of this.lists) {
-        if (!remoteLists.some(r => r.id === localList.id)) {
+        if (!localList.isSample && !realRemoteLists.some(r => r.id === localList.id)) {
           hasLocalNewerData = true;
+        }
+      }
+
+      // Ensure activeListId points to a valid active list
+      if (!this.activeListId || !this.lists.some(l => l.id === this.activeListId && l.status === 'active')) {
+        const firstActive = this.lists.find(l => l.status === 'active');
+        if (firstActive) {
+          this.activeListId = firstActive.id;
+          dbSetConfig('activeListId', firstActive.id).catch(() => {});
         }
       }
 

@@ -1,6 +1,6 @@
 <template>
   <div class="fixed inset-0 bg-black/50 backdrop-blur-md z-50 flex items-center justify-center p-4 select-none">
-    <div class="w-full max-w-md bg-[#FEF7FF] border border-[#CAC4D0] rounded-3xl shadow-2xl p-6 sm:p-8 overflow-hidden text-center">
+    <div class="w-full max-w-md bg-[#FEF7FF] border border-[#CAC4D0] rounded-3xl shadow-2xl p-6 sm:p-8 overflow-y-auto max-h-[94vh] text-center">
       <!-- Icon & Welcome Header -->
       <div class="w-16 h-16 rounded-2xl bg-[#6750A4] mx-auto flex items-center justify-center text-white shadow-lg mb-5">
         <svg class="w-8 h-8" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -9,9 +9,27 @@
       </div>
 
       <h2 class="text-xl sm:text-2xl font-extrabold uppercase tracking-tight text-[#1D1B20] mb-2">Welcome to Simple Lists</h2>
-      <p class="text-xs sm:text-sm font-medium text-[#49454F] mb-6 leading-relaxed">
-        Enter your shared synchronization phrase. All devices using the exact same phrase discover each other automatically and synchronize lists peer-to-peer.
+      <p class="text-xs sm:text-sm font-medium text-[#49454F] mb-5 leading-relaxed">
+        Enter a shared sync phrase — or scan a QR code from an existing device to copy your phrase and sync server instantly.
       </p>
+
+      <!-- Quick Pair via QR Code -->
+      <button
+        type="button"
+        @click="isQrScannerOpen = true"
+        class="w-full mb-5 py-3 px-4 bg-[#E8DEF8] hover:bg-[#D8C8F2] active:scale-[0.98] text-[#21005D] border border-[#CAC4D0] rounded-2xl text-xs font-extrabold uppercase tracking-wider transition-all shadow-sm flex items-center justify-center space-x-2"
+      >
+        <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2" d="M3 3h6v6H3V3zm12 0h6v6h-6V3zM3 15h6v6H3v-6zm13 0h2v2h-2v-2zm2 2h3v4h-4v-2m-1-2v4m-2-4h2" />
+        </svg>
+        <span>Scan QR / Pair Existing Device</span>
+      </button>
+
+      <div class="relative flex items-center justify-center mb-5">
+        <div class="border-t border-[#E6E0E9] w-full"></div>
+        <span class="bg-[#FEF7FF] px-3 text-[10px] font-bold uppercase tracking-wider text-[#79747E]">Or enter manually</span>
+        <div class="border-t border-[#E6E0E9] w-full"></div>
+      </div>
 
       <!-- Phrase Input Form -->
       <form @submit.prevent="handleStart" class="space-y-4 text-left">
@@ -50,6 +68,32 @@
           </p>
         </div>
 
+        <!-- Optional Sync Server URL -->
+        <div>
+          <button
+            type="button"
+            @click="showServerField = !showServerField"
+            class="text-[11px] font-bold uppercase tracking-wider text-[#6750A4] hover:underline flex items-center space-x-1"
+          >
+            <span>{{ showServerField ? '▾' : '▸' }} Optional: Add Sync Server URL</span>
+          </button>
+          <div v-if="showServerField" class="mt-2 space-y-1">
+            <input
+              v-model="serverUrlInput"
+              type="text"
+              placeholder="e.g. my-server.example.ts.net or ws://192.168.1.50:8080"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
+              class="w-full bg-white border border-[#CAC4D0] focus:border-[#6750A4] rounded-xl px-3.5 py-2.5 text-xs font-mono text-[#1D1B20] placeholder-[#79747E] focus:outline-none"
+            />
+            <p class="text-[10px] text-[#79747E]">
+              Used automatically whenever reachable; P2P stays active alongside it.
+            </p>
+          </div>
+        </div>
+
         <button
           type="submit"
           :disabled="!phraseInput.trim()"
@@ -64,24 +108,42 @@
 
       <!-- Trust note -->
       <div class="mt-6 pt-4 border-t border-[#E6E0E9] text-[11px] font-medium text-[#49454F] text-center">
-        🔒 Offline-first. Zero accounts. Synchronization occurs directly between devices over encrypted WebRTC.
+        🔒 Offline-first. Zero accounts. Works via direct P2P and/or your own sync server.
       </div>
     </div>
+
+    <!-- QR Scanner Modal -->
+    <QrPairingModal
+      v-if="isQrScannerOpen"
+      initial-mode="scan"
+      @close="isQrScannerOpen = false"
+    />
   </div>
 </template>
 
 <script setup>
 import { ref } from 'vue';
 import { useListStore } from '../stores/listStore.js';
+import QrPairingModal from './QrPairingModal.vue';
 
 const store = useListStore();
 const phraseInput = ref('');
+const serverUrlInput = ref(store.serverUrl || '');
 const showPassword = ref(false);
+const showServerField = ref(false);
+const isQrScannerOpen = ref(false);
 
 async function handleStart() {
-  if (phraseInput.value.trim()) {
+  if (!phraseInput.value.trim()) return;
+  if (serverUrlInput.value.trim()) {
+    await store.applyPairingConfig({
+      phrase: phraseInput.value.trim(),
+      serverUrl: serverUrlInput.value.trim(),
+      p2pEnabled: store.p2pEnabled,
+      usePublicRelay: store.usePublicRelay
+    });
+  } else {
     await store.configurePhrase(phraseInput.value.trim());
   }
 }
 </script>
-

@@ -45,36 +45,26 @@
 
       <!-- Right: Sync status & Actions -->
       <div class="flex items-center space-x-1.5 sm:space-x-2 shrink-0">
-        <!-- Live Sync Status Pill -->
+        <!-- Live Sync Status Pill (Hybrid: Server + P2P) -->
         <button
           @click="store.isSettingsModalOpen = true"
           class="flex items-center space-x-2 px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider transition-all active:scale-95 shadow-sm"
-          :class="[
-            store.syncState.peerCount > 0 
-              ? 'bg-[#E8DEF8] text-[#21005D] border border-[#CAC4D0]/60'
-              : store.syncState.signalingState === 'connected'
-              ? 'bg-amber-100 text-amber-900 border border-amber-300'
-              : 'bg-[#F3F0F7] text-[#49454F] border border-[#CAC4D0]/60'
-          ]"
-          :title="`Sync Status: ${syncLabel}. Click for details.`"
+          :class="pillClass"
+          :title="`Sync Status: ${syncTooltip}. Click for details.`"
         >
-          <!-- Status pulsing dot -->
+          <!-- Status dot -->
           <span class="relative flex h-2 w-2">
             <span
-              v-if="store.syncState.peerCount > 0"
+              v-if="isActivelySynced"
               class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-500 opacity-75"
             ></span>
             <span
               class="relative inline-flex rounded-full h-2 w-2"
-              :class="[
-                store.syncState.peerCount > 0 ? 'bg-emerald-600' :
-                store.syncState.signalingState === 'connected' ? 'bg-amber-500' :
-                'bg-rose-400'
-              ]"
+              :class="dotClass"
             ></span>
           </span>
           <span class="hidden sm:inline">{{ syncLabel }}</span>
-          <span v-if="store.syncState.peerCount > 0" class="sm:hidden font-mono text-[11px]">{{ store.syncState.peerCount }}p</span>
+          <span class="sm:hidden font-mono text-[11px]">{{ syncCompactLabel }}</span>
         </button>
 
         <!-- Add Folder toggle -->
@@ -154,17 +144,79 @@ const deletedCount = computed(() => {
   return list.items.filter(i => i.status === 'deleted').length;
 });
 
-const syncLabel = computed(() => {
+const isServerConnected = computed(() => store.serverState.status === 'connected');
+const isServerAuthError = computed(() => store.serverState.status === 'auth_error');
+const isActivelySynced = computed(() => isServerConnected.value || store.syncState.peerCount > 0);
+
+const pillClass = computed(() => {
+  if (isServerAuthError.value) {
+    return 'bg-rose-100 text-rose-900 border border-rose-300';
+  }
+  if (isServerConnected.value) {
+    return 'bg-emerald-50 text-emerald-900 border border-emerald-300';
+  }
   if (store.syncState.peerCount > 0) {
-    return `${store.syncState.peerCount} ${store.syncState.peerCount === 1 ? 'Peer' : 'Peers'}`;
+    return 'bg-[#E8DEF8] text-[#21005D] border border-[#CAC4D0]/60';
   }
-  if (store.syncState.signalingState === 'connected') {
-    return '0 Peers';
+  if (store.serverUrl && store.pendingServerChanges > 0) {
+    return 'bg-amber-50 text-amber-900 border border-amber-300';
   }
-  if (store.syncState.signalingState === 'connecting') {
-    return 'Connecting';
+  if (store.p2pEnabled && store.syncState.signalingState === 'connected') {
+    return 'bg-amber-100 text-amber-900 border border-amber-300';
   }
+  return 'bg-[#F3F0F7] text-[#49454F] border border-[#CAC4D0]/60';
+});
+
+const dotClass = computed(() => {
+  if (isServerAuthError.value) return 'bg-rose-600';
+  if (isServerConnected.value) return 'bg-emerald-600';
+  if (store.syncState.peerCount > 0) return 'bg-emerald-600';
+  if (store.serverUrl && store.pendingServerChanges > 0) return 'bg-amber-500';
+  if (store.p2pEnabled && store.syncState.signalingState === 'connected') return 'bg-amber-500';
+  if (store.serverUrl) return 'bg-neutral-400';
+  return 'bg-rose-400';
+});
+
+const syncLabel = computed(() => {
+  const peers = store.syncState.peerCount;
+  if (isServerAuthError.value) return 'Auth Error';
+  if (isServerConnected.value) {
+    return peers > 0 ? `Server · ${peers}p` : 'Server ✓';
+  }
+  if (peers > 0) {
+    return `${peers} ${peers === 1 ? 'Peer' : 'Peers'}`;
+  }
+  if (store.serverUrl) {
+    if (store.serverState.status === 'connecting') return 'Connecting';
+    if (store.pendingServerChanges > 0) return `Saved (${store.pendingServerChanges})`;
+    return 'Local';
+  }
+  if (store.syncState.signalingState === 'connected') return '0 Peers';
+  if (store.syncState.signalingState === 'connecting') return 'Connecting';
   return 'Offline';
+});
+
+const syncCompactLabel = computed(() => {
+  const peers = store.syncState.peerCount;
+  if (isServerAuthError.value) return '!';
+  if (isServerConnected.value) return peers > 0 ? `S+${peers}` : 'S✓';
+  if (peers > 0) return `${peers}p`;
+  if (store.serverUrl && store.pendingServerChanges > 0) return `${store.pendingServerChanges}`;
+  return '';
+});
+
+const syncTooltip = computed(() => {
+  const parts = [];
+  if (store.serverUrl) {
+    if (isServerConnected.value) parts.push('Sync Server connected');
+    else if (isServerAuthError.value) parts.push('Sync Server auth error');
+    else if (store.pendingServerChanges > 0) parts.push(`Saved locally (${store.pendingServerChanges} pending)`);
+    else parts.push('Sync Server unreachable (local mode)');
+  }
+  if (store.p2pEnabled) {
+    parts.push(`P2P: ${store.syncState.peerCount} peers`);
+  }
+  return parts.join(' · ') || syncLabel.value;
 });
 
 function startEditingTitle() {
